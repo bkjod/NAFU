@@ -63,12 +63,17 @@ class Bottleneck(nn.Module):
 
 
 class ResNet(nn.Module):
-    def __init__(self, block, num_blocks, num_classes=10):
+    def __init__(self, block, num_blocks, num_classes=10, imagenet_stem=False):
         super(ResNet, self).__init__()
         self.in_planes = 64
 
-        self.conv1 = nn.Conv2d(3, 64, kernel_size=3,
-                               stride=1, padding=1, bias=False)
+        self.imagenet_stem = imagenet_stem
+        if imagenet_stem:
+            self.conv1 = nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3, bias=False)
+            self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+        else:
+            self.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+            self.maxpool = nn.Identity()
         self.bn1 = nn.BatchNorm2d(64)
         self.layer1 = self._make_layer(block, 64, num_blocks[0], stride=1)
         self.layer2 = self._make_layer(block, 128, num_blocks[1], stride=2)
@@ -86,11 +91,15 @@ class ResNet(nn.Module):
 
     def forward(self, x):
         out = F.relu(self.bn1(self.conv1(x)))
+        out = self.maxpool(out)
         out = self.layer1(out)
         out = self.layer2(out)
         out = self.layer3(out)
         out = self.layer4(out)
-        out = F.avg_pool2d(out, 4)
+        if self.imagenet_stem:
+            out = F.adaptive_avg_pool2d(out, 1)
+        else:
+            out = F.avg_pool2d(out, 4)
         out = out.view(out.size(0), -1)
         out = self.linear(out)
         return out
@@ -252,11 +261,22 @@ def attack(num=10):
 def LSTM(num=80):
     return MyLSTM(num_classes=num)
 
-def test():
-    net = ResNet18()
-    y = net(torch.randn(1, 3, 32, 32))
-    print(y.size())
-    print(y)
 
-if __name__ == "__main__":
-    test()
+def ImageNetResNet152(num=1000):
+    return ResNet(Bottleneck, [3, 8, 36, 3], num_classes=num, imagenet_stem=True)
+
+
+def build_model(conf):
+    if conf["type"] == "imagenet-1k":
+        return ImageNetResNet152(conf["CLASS_NUM"])
+    constructors = {
+        "resnet18": ResNet18,
+        "resnet34": ResNet34,
+        "resnet50": ResNet50,
+        "resnet101": ResNet101,
+        "resnet152": ResNet152,
+        "vgg16": Vgg16,
+        "CNN": CNN,
+        "LSTM": LSTM,
+    }
+    return constructors[conf["model_name"]](conf["CLASS_NUM"])

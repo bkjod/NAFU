@@ -1,268 +1,166 @@
-import sys
-import time
-import resnet_model
-import torch
 import argparse
+import copy
+import csv
 import json
 import random
-from data_pre import get_dataset
-import os
+import sys
+import time
+from pathlib import Path
+
 import numpy as np
-import torchvision
 import torch
-from torch import nn
-import csv
+import torch.nn.functional as F
 
-def mkdir(path):
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-	folder = os.path.exists(path)
-
-	if not folder:
-		os.makedirs(path)
+from data_pre import get_dataset, prepare_imagenet_partition
+from resnet_model import build_model
 
 
-global folder_name
-folder_name = "./pre_train/0"
-mkdir(folder_name)
-
-global activate_amount
-activate_amount = 1
-
-
-def eval_model(model, data_loader):
-    print("Start evaluating the model!")
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    model.to(device)
+@torch.no_grad()
+def eval_model(model, data_loader, device):
     model.eval()
-    total_loss = 0.0
     correct = 0
-    dataset_size = 0
-
-    for batch_id, batch in enumerate(data_loader):
-        data, target = batch
-        dataset_size += data.size()[0]
-        if torch.cuda.is_available():
-            data = data.to(device)
-            target = target.to(device)
-        output = model(data)
-
-        total_loss += torch.nn.functional.cross_entropy(
-              output,
-              target,
-              reduction='sum'
-            ).item()
-
-        pred = output.data.max(1)[1]
-        correct += pred.eq(target.data.view_as(pred)).cpu().sum().item()
-
-    acc = 100.0 * (float(correct) / float(dataset_size))
-    total_l = total_loss / dataset_size
-
-    return acc, total_l
+    samples = 0
+    loss = 0.0
+    for images, labels in data_loader:
+        images, labels = images.to(device), labels.to(device)
+        output = model(images)
+        loss += F.cross_entropy(output, labels, reduction="sum").item()
+        correct += output.argmax(1).eq(labels).sum().item()
+        samples += labels.numel()
+    return 100.0 * correct / samples, loss / samples
 
 
-def aggregate_model(global_model, recieved_model, conf, e):
-    global activate_amount
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-
-    print("activate_amount:", activate_amount)
-    active_recieved = recieved_model[:activate_amount]
-
-    global_gradient = global_model.state_dict()
-    for name, data in global_gradient.items():
-        global_gradient[name] = torch.zeros_like(data).to(device).float()
-    if conf["model_name"] == "resnet18":
-        gra = resnet_model.ResNet18(num=conf["CLASS_NUM"]).to(device)
-    elif conf["model_name"] == "vgg16":
-        gra = resnet_model.Vgg16(num=conf["CLASS_NUM"]).to(device)
-    elif conf["model_name"] == "CNN":
-        gra = resnet_model.CNN(num=conf["CLASS_NUM"]).to(device)
-    elif conf["model_name"] == "LSTM":
-        gra = resnet_model.LSTM(num=conf["CLASS_NUM"]).to(device)
-    else:
-        pass
-
-    total_agg_size = 0
-    for gra_way in active_recieved:
-        total_agg_size += gra_way[2]
-
-    for name, data in global_model.state_dict().items():
-        for gra_way in active_recieved:
-            gra.load_state_dict(torch.load(gra_way[1]))
-            gra_state = gra.state_dict()
-            update_layer = gra_state[name] * (gra_way[2]/total_agg_size)
-            global_gradient[name] += update_layer
-
-        if data.type() != global_gradient[name].type():
-            global_gradient[name] = torch.round(global_gradient[name]).to(torch.int64)
-        else:
-            pass
-        data.copy_(global_gradient[name])
-
-    return global_model
+def learning_rate(conf, round_index):
+    base = conf["local_lr"]
+    warmup = conf.get("warmup_epochs", 0)
+    if warmup > 1 and round_index < warmup:
+        first = conf["warmup_start_lr"]
+        return first + (base - first) * round_index / (warmup - 1)
+    drops = sum(round_index >= milestone for milestone in conf.get("lr_milestones", ()))
+    return max(base * conf.get("lr_gamma", 0.1) ** drops, conf.get("min_lr", 0.0))
 
 
-def train_model(model, optimizer, data_loader, conf, seq):
-    global folder_name
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+def train_model(model, optimizer, data_loader, conf, device):
     model.train()
-    gra_dict = {}
-    for name, data in model.state_dict().items():
-        gra_dict[name] = model.state_dict()[name].clone()
-
-    for e in range(conf["local_epochs"]):
-        for batch_id, batch in enumerate(data_loader):
-            data, target = batch
-            if torch.cuda.is_available():
-                data = data.to(device)
-                target = target.to(device)
-
-            optimizer.zero_grad()
-            output = model(data)
-            loss = torch.nn.functional.cross_entropy(output, target)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=conf["clip"])
+    for _ in range(conf["local_epochs"]):
+        for images, labels in data_loader:
+            images, labels = images.to(device), labels.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            F.cross_entropy(model(images), labels).backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), conf["clip"])
             optimizer.step()
 
-            if batch_id % 10 == 0:
-                print("\t \t Finish ", batch_id, "/", len(data_loader), "batches.")
 
-        print("\t Client", seq, " finsh ", e, " epoches train! ")
+@torch.no_grad()
+def add_client_state(aggregate, state, weight, imagenet):
+    for name, tensor in state.items():
+        if imagenet and name.endswith("num_batches_tracked"):
+            torch.maximum(aggregate[name], tensor, out=aggregate[name])
+        else:
+            aggregate[name].add_(tensor, alpha=weight)
 
-    torch.save(model.state_dict(), folder_name + "/local_model_" + str(seq) + ".pt")
 
-    for k, v in model.state_dict().items():
-        gra_dict[k] = v - gra_dict[k]
-    torch.save(gra_dict, folder_name + "/gradient_" + str(seq) + ".pt")
+@torch.no_grad()
+def apply_aggregate(model, aggregate):
+    for name, tensor in model.state_dict().items():
+        value = aggregate[name]
+        tensor.copy_(value if torch.is_floating_point(tensor) else value.round())
 
-    return model
+
+def run_training(conf, start_model=None):
+    seed = conf.get("seed", 0)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    imagenet = conf["type"] == "imagenet-1k"
+    recovery = start_model is not None
+    if imagenet and not recovery:
+        prepare_imagenet_partition(conf)
+
+    requester = int(conf["unlearning_seq"])
+    clients = list(range(conf["no_models"]))
+    if recovery:
+        clients.remove(requester)
+    dataset_args = (conf.get("data_root", "../data/"), conf["type"])
+    eval_loader, _ = get_dataset(*dataset_args, "s", conf, -1)
+    loaders = {client: get_dataset(*dataset_args, "c", conf, client) for client in clients}
+
+    global_model = build_model(conf).to(device)
+    if recovery:
+        global_model.load_state_dict(torch.load(start_model, map_location=device))
+    local_model = copy.deepcopy(global_model)
+    global_state = global_model.state_dict()
+    fraction = conf.get("post_k", conf["k"]) if recovery else conf["k"]
+    active_count = max(1, int(fraction * len(clients)))
+    rounds = conf["post_train_epochs"] if recovery else conf["global_epochs"]
+    target_accuracy = conf.get("target_accuracy", float("inf")) if recovery else float("inf")
+    weight_decay = conf.get("weight_decay", 0.0 if recovery else 0.01)
+    directory = Path("post_train" if recovery else "pre_train")
+    directory.mkdir(exist_ok=True)
+
+    requester_upload = None
+    start = time.perf_counter()
+    with (directory / "metrics.csv").open("w", newline="", encoding="utf-8") as file:
+        metrics = csv.writer(file)
+        metrics.writerow(("round", "accuracy", "loss", "seconds"))
+        if recovery:
+            accuracy, loss = eval_model(global_model, eval_loader, device)
+            metrics.writerow((0, accuracy, loss, time.perf_counter() - start))
+            if accuracy >= target_accuracy:
+                rounds = 0
+        for round_index in range(rounds):
+            active = sorted(random.sample(clients, active_count))
+            total_size = sum(loaders[client][1] for client in active)
+            lr = learning_rate(conf, round_index)
+            aggregate = {
+                name: torch.zeros_like(tensor, dtype=torch.float32)
+                for name, tensor in global_state.items()
+            }
+            for client in active:
+                loader, size = loaders[client]
+                local_model.load_state_dict(global_state)
+                optimizer = torch.optim.SGD(
+                    local_model.parameters(),
+                    lr=lr,
+                    momentum=conf["local_momentum"],
+                    weight_decay=weight_decay,
+                )
+                train_model(local_model, optimizer, loader, conf, device)
+                weight = size / total_size
+                state = local_model.state_dict()
+                add_client_state(aggregate, state, weight, imagenet)
+                if client == requester:
+                    requester_upload = {
+                        "state_dict": {
+                            name: tensor.detach().cpu().clone() for name, tensor in state.items()
+                        },
+                        "aggregation_weight": weight,
+                        "round": round_index + 1,
+                    }
+            apply_aggregate(global_model, aggregate)
+            accuracy, loss = eval_model(global_model, eval_loader, device)
+            metrics.writerow((round_index + 1, accuracy, loss, time.perf_counter() - start))
+            file.flush()
+            print(f"Round {round_index + 1}: accuracy {accuracy:.2f}%, loss {loss:.4f}")
+            if accuracy >= target_accuracy:
+                break
+
+    torch.save(global_state, directory / "global_model.pt")
+    if not recovery:
+        torch.save(requester_upload, directory / "requester_upload.pt")
 
 
 def main():
-    global activate_amount
-    global folder_name
-
-    parser = argparse.ArgumentParser(description='Federated Learning')
-    parser.add_argument('-c', '--conf', dest='conf')
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-c", "--conf", required=True)
     args = parser.parse_args()
-    with open(args.conf, 'r', encoding='utf-8') as f:
-        conf = json.load(f)
+    with open(args.conf, encoding="utf-8") as file:
+        run_training(json.load(file))
 
-
-    eval_loader, eval_loader_list = get_dataset("../data/", conf["type"], "s", conf, -1)
-
-
-    workers = conf["no_models"]
-    worker_conf = {}
-
-    for i in range(workers):
-        resource = 1
-        print("Client ", i, " has ", resource, " resource.")
-        time.sleep(0.1)
-        train_loader, train_len, unused_loader = get_dataset("../data/", conf["type"], "c", conf, i)
-        worker_conf[i] = [resource, train_loader, 0, 0, folder_name + "/global_model_0.pt", train_len]
-    remain_clients = list(range(workers))
-    activate_amount = int(conf["k"]* len(remain_clients))
-
-
-    global_epoch = 0
-    have_recieved_model = []
-    time_clock = 0
-    uploaded_model = 0
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-
-
-    if conf["model_name"] == "resnet18":
-        global_model = resnet_model.ResNet18(num=conf["CLASS_NUM"]).to(device)
-    elif conf["model_name"] == "vgg16":
-        global_model = resnet_model.Vgg16(num=conf["CLASS_NUM"]).to(device)
-    elif conf["model_name"] == "CNN":
-        global_model = resnet_model.CNN(num=conf["CLASS_NUM"]).to(device)
-    elif conf["model_name"] == "LSTM":
-        global_model = resnet_model.LSTM(num=conf["CLASS_NUM"]).to(device)
-    else:
-        pass
-    torch.save(global_model.state_dict(), folder_name + "/global_model_0.pt")
-
-
-    start_time = time.time()
-    while global_epoch < conf["global_epochs"]:
-        folder_name = "./pre_train/"+str(global_epoch)
-        mkdir(folder_name)
-
-
-        print("\nGlobal Epoch ", global_epoch, " Starts! \n")
-
-        active_client = random.sample(remain_clients, activate_amount)
-
-        for client_seq_number in remain_clients:
-
-            if client_seq_number in active_client:
-
-                print("\t Client ", client_seq_number, "start train!")
-
-                train_loader = worker_conf[client_seq_number][1]
-                using_train_model =  worker_conf[client_seq_number][4]
-                if conf["model_name"] == "resnet18":
-                    local_model = resnet_model.ResNet18(num=conf["CLASS_NUM"]).to(device)
-                elif conf["model_name"] == "vgg16":
-                    local_model = resnet_model.Vgg16(num=conf["CLASS_NUM"]).to(device)
-                elif conf["model_name"] == "CNN":
-                    local_model = resnet_model.CNN(num=conf["CLASS_NUM"]).to(device)
-                elif conf["model_name"] == "LSTM":
-                    local_model = resnet_model.LSTM(num=conf["CLASS_NUM"]).to(device)
-                else:
-                    pass
-                local_model.load_state_dict(torch.load(using_train_model))
-
-
-                optimizer = torch.optim.SGD(local_model.parameters(), lr=conf['local_lr'], momentum=conf['local_momentum'], weight_decay=0.01)
-                local_model = train_model(local_model, optimizer, train_loader, conf, client_seq_number)
-
-                print("Client ", client_seq_number, "finish train and upload gradient!")
-                gra =  folder_name + "/local_model_" + str(client_seq_number) + ".pt"
-                have_recieved_model.append([client_seq_number, gra, worker_conf[client_seq_number][5]])
-                uploaded_model += 1
-
-            else:
-                print("Client ", client_seq_number, "keep training!")
-
-        recieved_amount = len(have_recieved_model)
-        print("\nUsing ", time_clock, " time clocks and recieve ", recieved_amount, " models! \n")
-
-        time.sleep(0.1)
-
-        if recieved_amount < activate_amount:
-            print("Waiting for enough models! Need ", activate_amount, ", but recieved ", recieved_amount)
-        else:
-            print("Having recieved enough models. Need ", activate_amount, ", and recieved ", recieved_amount)
-
-            global_model = aggregate_model(global_model, have_recieved_model, conf, global_epoch)
-
-
-            total_acc, total_loss = eval_model(global_model, eval_loader)
-            this_time = time.time()
-            print("Global Epoch ", global_epoch, "\t total loss: ", total_loss, " \t total acc: ", total_acc)
-            with open('PreTrain_'+conf["model_name"]+'_'+conf["type"]+'_acc_with'+'_alpha_'+str(conf["alpha"])+'.csv', mode='a+', newline='') as file:
-                writer = csv.writer(file)
-
-                writer.writerow([global_epoch, total_acc, total_loss, this_time - start_time])
-
-            with open('PreTrain_'+conf["model_name"]+'_'+conf["type"]+'_clientidx_with'+'_alpha_'+str(conf["alpha"])+'.csv', mode='a+', newline='') as file:
-                writer = csv.writer(file)
-
-                writer.writerow([global_epoch, active_client])
-
-
-            have_recieved_model = have_recieved_model[activate_amount:]
-            torch.save(global_model.state_dict(), folder_name + "/global_model_"+str(global_epoch)+".pt")
-
-
-            for client_seq_number in range(workers):
-                worker_conf[client_seq_number][4] = folder_name + '/global_model_'+str(global_epoch)+'.pt'
-
-        global_epoch += 1
-        time.sleep(0.1)
 
 if __name__ == "__main__":
     main()

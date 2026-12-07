@@ -3,21 +3,103 @@ import numpy as np
 import torch
 import random
 import os
-import json
+from collections import defaultdict
+from functools import lru_cache
+from pathlib import Path
 
-def mkdir(path):
+from torch.utils.data import DataLoader, SubsetRandomSampler
 
-	folder = os.path.exists(path)
 
-	if not folder:
-		os.makedirs(path)
+class NumericImageFolder(datasets.ImageFolder):
+    def find_classes(self, directory):
+        classes = [entry.name for entry in os.scandir(directory) if entry.is_dir()]
+        classes.sort(key=int if all(name.isdecimal() for name in classes) else str)
+        return classes, {name: index for index, name in enumerate(classes)}
+
+
+@lru_cache(maxsize=1)
+def imagenet_datasets(root):
+    normalize = transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+    train_transform = transforms.Compose([
+        transforms.RandomResizedCrop(224),
+        transforms.RandomHorizontalFlip(),
+        transforms.ColorJitter(0.4, 0.4, 0.4, 0.1),
+        transforms.ToTensor(),
+        normalize,
+    ])
+    val_transform = transforms.Compose([
+        transforms.Resize(256),
+        transforms.CenterCrop(224),
+        transforms.ToTensor(),
+        normalize,
+    ])
+    return (
+        NumericImageFolder(root / "train", train_transform),
+        NumericImageFolder(root / "val", val_transform),
+    )
+
+
+def dirichlet_partition(label_to_indices, conf):
+    proportions = np.random.dirichlet(
+        [conf["alpha"]] * conf["no_models"], len(label_to_indices)
+    )
+    partition = {}
+    for label, indices in label_to_indices.items():
+        counts = np.rint(proportions[label] * len(indices)).astype(int)
+        cuts = counts.cumsum()[:-1]
+        partition[label] = [chunk.tolist() for chunk in np.split(indices, cuts)]
+    return partition
+
+
+def imagenet_partition_path(conf):
+    filename = (
+        f"data_partition_with_HeteroDiri_dataset_{conf['type']}_"
+        f"{conf['alpha']}_and_{conf['no_models']}_models.pt"
+    )
+    return Path(conf.get("partition_file", filename)).resolve()
+
+
+def prepare_imagenet_partition(conf):
+    path = imagenet_partition_path(conf)
+    if not path.exists():
+        train_dataset, _ = imagenet_datasets(Path(conf["imagenet_root"]).resolve())
+        label_to_indices = defaultdict(list)
+        for index, label in enumerate(train_dataset.targets):
+            label_to_indices[label].append(index)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(dirichlet_partition(label_to_indices, conf), path)
+
+
+@lru_cache(maxsize=1)
+def load_imagenet_partition(path):
+    return torch.load(path, map_location="cpu")
+
+
+def get_imagenet_dataset(conf, roll, user_id):
+    train_dataset, val_dataset = imagenet_datasets(Path(conf["imagenet_root"]).resolve())
+    loader_options = {
+        "num_workers": conf.get("num_workers", 0),
+        "pin_memory": torch.cuda.is_available(),
+    }
+    if roll == "s":
+        return DataLoader(val_dataset, batch_size=conf["eval_batch_size"], **loader_options), {}
+    partition = load_imagenet_partition(imagenet_partition_path(conf))
+    indices = [index for clients in partition.values() for index in clients[user_id]]
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=conf["batch_size"],
+        sampler=SubsetRandomSampler(indices),
+        drop_last=True,
+        **loader_options,
+    )
+    return train_loader, len(indices)
+
 
 def get_dataset(dir, name, roll, conf, user_id):
+    if name == "imagenet-1k":
+        return get_imagenet_dataset(conf, roll, user_id)
 
-    if torch.cuda.is_available():
-        pin = True
-    else:
-        pin = False
+    pin = torch.cuda.is_available()
 
     if name == 'mnist':
         transform_train = transforms.Compose([
@@ -75,7 +157,7 @@ def get_dataset(dir, name, roll, conf, user_id):
             label = eval_dataset.targets[i]
             if label not in label_to_indices:
                 label_to_indices[label] = []
-            if len(label_to_indices[label]) < conf["server_eval_size"]:
+            if len(label_to_indices[label]) < conf.get("server_eval_size", 1):
                 label_to_indices[label].append(i)
 
 
@@ -100,32 +182,7 @@ def get_dataset(dir, name, roll, conf, user_id):
 
                 Data_partition = {}
                 if conf["non_iid"] == "HeteroDiri":
-                    partition = np.random.dirichlet([conf["alpha"]]*conf["no_models"], len(label_to_indices))
-                    label_partition = {}
-                    for label, indices in label_to_indices.items():
-                        label_partition[label] = partition[label]
-
-                    label_indices = {}
-                    for label, indices in label_to_indices.items():
-                        label_indices[label] = np.arange(0, len(indices), 1)
-
-                    Dataset_label_indices = {}
-                    for label, parti in label_partition.items():
-                        par = []
-                        for p in parti:
-                            par.append(round(p * len(label_indices[label])))
-                        par = np.cumsum(par)
-                        par[-1] = len(label_indices[label])
-                        Dataset_label_indices[label] = np.split(label_indices[label], par)
-
-                    for label in label_partition:
-                        Data_partition[label] = []
-                        for indices in Dataset_label_indices[label]:
-                            data_indices = []
-                            for i in indices:
-                                data_indices.append(label_to_indices[label][i])
-                            Data_partition[label].append(data_indices)
-
+                    Data_partition = dirichlet_partition(label_to_indices, conf)
                 elif conf["non_iid"] == "Shards":
                     squence_indeices = []
                     for label, indices in label_to_indices.items():
@@ -224,141 +281,3 @@ def get_dataset(dir, name, roll, conf, user_id):
 
 
         return train_loader, len(train_indices)
-
-def get_dataset_by_seq(dir, name, roll, conf, user_id):
-
-    if torch.cuda.is_available():
-        pin = True
-    else:
-        pin = False
-
-    if name == 'mnist':
-        transform_train = transforms.Compose([
-            transforms.RandomCrop(32, padding=4),
-            transforms.RandomHorizontalFlip(),
-            transforms.Grayscale(num_output_channels=3),
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-        ])
-        transform_test = transforms.Compose([
-            transforms.RandomCrop(32, padding=4),
-            transforms.RandomHorizontalFlip(),
-            transforms.Grayscale(num_output_channels=3),
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-        ])
-
-        train_dataset = datasets.EMNIST(dir, train=True, download=True, transform=transform_train,split = 'byclass' )
-        eval_dataset = datasets.EMNIST(dir, train=False, transform=transform_test,split = 'byclass' )
-    elif name == 'cifar10':
-        transform_train = transforms.Compose([
-            transforms.RandomCrop(32, padding=4),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-        ])
-        transform_test = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-        ])
-
-        train_dataset = datasets.CIFAR10(dir, train=True, download=True, transform=transform_train)
-        eval_dataset = datasets.CIFAR10(dir, train=False, transform=transform_test)
-    elif name == 'cifar100':
-        transform_train = transforms.Compose([
-            transforms.RandomCrop(32, padding=4),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-        ])
-        transform_test = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-        ])
-
-        train_dataset = datasets.CIFAR100(dir, train=True, download=True, transform=transform_train)
-        eval_dataset = datasets.CIFAR100(dir, train=False, transform=transform_test)
-
-
-    if roll == "s":
-        label_to_indices = {}
-        eval_loader_list = {}
-
-        for i in range(len(eval_dataset)):
-            label = eval_dataset.targets[i]
-            if label not in label_to_indices:
-                label_to_indices[label] = []
-            if len(label_to_indices[label]) < conf["server_eval_size"]:
-                label_to_indices[label].append(i)
-
-
-        for label, indices in label_to_indices.items():
-            eval_loader_label = torch.utils.data.DataLoader(eval_dataset,batch_size=conf["batch_size"],pin_memory = pin,
-                                sampler=torch.utils.data.sampler.SubsetRandomSampler(indices))
-            eval_loader_list[label] = eval_loader_label
-        eval_loader = torch.utils.data.DataLoader(eval_dataset,batch_size=conf["batch_size"],shuffle=True, drop_last=True,pin_memory = pin)
-        return eval_loader, eval_loader_list
-    else:
-        if user_id == 0:
-            if conf["redistribution"] == "y":
-                label_to_indices = {}
-                eval_loader_list = {}
-
-                for i in range(len(train_dataset)):
-                    label = int(train_dataset.targets[i])
-                    if label not in label_to_indices:
-                        label_to_indices[label] = []
-                    label_to_indices[label].append(i)
-
-                Data_partition = []
-                Unlearn_partition = []
-                target_clients = random.sample(list(range(conf["no_models"])), int(conf["unlearn_sample_rate"]*conf["no_models"]))
-                mkdir("./unlearning_idx")
-                torch.save(target_clients, "./unlearning_idx/unlearn_client.pt")
-                privacy_rate = len(target_clients)/conf["no_models"]
-                labels = list(label_to_indices.keys())
-                labels.remove(conf["target_label"])
-                for i in range(conf["no_models"]):
-                    data_indices = []
-                    unlearn_indices = []
-                    if i in target_clients:
-                        for k,v in label_to_indices.items():
-                            if k in labels:
-                                data_indices += random.sample(v, int(conf["alpha"]*len(v)))
-                                unlearn_indices += random.sample(v, int(privacy_rate*len(v)))
-                            else:
-                                data_indices += random.sample(v, int(privacy_rate*len(v)))
-
-                    else:
-                        for k,v in label_to_indices.items():
-                            if k in labels:
-                                data_indices += random.sample(v, int(conf["alpha"]*len(v)))
-
-                    Data_partition.append(data_indices)
-                    Unlearn_partition.append(unlearn_indices)
-
-                torch.save(Data_partition, "./data_partition_with_"+conf["non_iid"]+"_dataset_"+str(conf["type"])+"_"+str(conf["alpha"])+"_and_"+str(conf["no_models"])+"_models.pt")
-                torch.save(Unlearn_partition, "./unlearn_partition_with_"+conf["non_iid"]+"_dataset_"+str(conf["type"])+"_"+str(conf["alpha"])+"_and_"+str(conf["no_models"])+"_models.pt")
-            else:
-                Data_partition = torch.load("./data_partition_with_"+conf["non_iid"]+"_dataset_"+str(conf["type"])+"_"+str(conf["alpha"])+"_and_"+str(conf["no_models"])+"_models.pt")
-                Unlearn_partition = torch.load("./unlearn_partition_with_"+conf["non_iid"]+"_dataset_"+str(conf["type"])+"_"+str(conf["alpha"])+"_and_"+str(conf["no_models"])+"_models.pt")
-        else:
-            Data_partition = torch.load("./data_partition_with_"+conf["non_iid"]+"_dataset_"+str(conf["type"])+"_"+str(conf["alpha"])+"_and_"+str(conf["no_models"])+"_models.pt")
-            Unlearn_partition = torch.load("./unlearn_partition_with_"+conf["non_iid"]+"_dataset_"+str(conf["type"])+"_"+str(conf["alpha"])+"_and_"+str(conf["no_models"])+"_models.pt")
-
-        train_indices = Data_partition[user_id]
-        train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=conf["batch_size"], pin_memory = pin,drop_last=True,
-                                    sampler=torch.utils.data.sampler.SubsetRandomSampler(train_indices))
-        remain_indices = Unlearn_partition[user_id]
-        remain_loader = torch.utils.data.DataLoader(train_dataset, batch_size=conf["batch_size"], pin_memory = pin,drop_last=True,
-                                    sampler=torch.utils.data.sampler.SubsetRandomSampler(remain_indices))
-        return train_loader, len(train_indices), remain_loader, len(remain_indices)
-
-
-if __name__ == "__main__":
-    import json
-    import time
-    with open("tconf.json", 'r', encoding='utf-8') as f:
-        conf = json.load(f)
-
-    train_loader = get_dataset("../data/", conf["type"], "c", conf, 0)

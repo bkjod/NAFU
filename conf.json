@@ -1,0 +1,20 @@
+{
+	"model_name" : "resnet18",
+	"no_models" : 2,
+	"type" : "cifar10",
+	"CLASS_NUM" : 10,
+	"clip":20,
+	"global_epochs" : 200,
+	"local_epochs" : 2,
+	"k" : 1,
+	"batch_size" : 50,
+	"non_iid": "iid",
+	"local_lr" : 0.001,
+	"local_momentum" : 0,
+	"redistribution" : "n",
+	"alpha":0.5,
+	"unlearning_seq": "1",
+	"resample": "n",
+	"unlearn_sample_rate":0.2,
+	"retrain_epochs": 20
+}
